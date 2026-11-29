@@ -121,6 +121,7 @@ final class BotDetailViewModel {
     }
 
     /// 发送单个轴的字段更新 (其他字段为 nil, 不影响已有状态)
+    /// value=false (停止) 时标记 isStop 触发重试 + reset 兜底
     @MainActor
     private func sendAxisMovement(_ axis: MovementAxis, value: Bool) {
         let req: SetMovementStateRequest
@@ -133,7 +134,7 @@ final class BotDetailViewModel {
         case .sneak:    req = SetMovementStateRequest(sneaking: value)
         case .sprint:   req = SetMovementStateRequest(sprinting: value)
         }
-        sendMovementRequest(req)
+        sendMovementRequest(req, isStop: !value)
     }
 
     /// 跳跃: 支持长按 (按住空格 = 持续跳跃), 点击瞬时也发送 jumping=true
@@ -167,17 +168,88 @@ final class BotDetailViewModel {
     }
 
     /// 统一发送部分更新请求
+    /// 停止移动 (value=false) 时加重试, 避免松手请求失败导致 Bot 一直走
     @MainActor
-    private func sendMovementRequest(_ request: SetMovementStateRequest) {
+    private func sendMovementRequest(_ request: SetMovementStateRequest, isStop: Bool = false) {
         let instanceId = self.instanceId
         let botId = self.botId
         Task {
-            do {
-                _ = try await SoulFireAPI.setMovement(instanceId: instanceId, botId: botId, request: request)
-            } catch {
-                // 静默失败, 移动控制不应弹出错误打断用户
+            var attempts = isStop ? 3 : 1
+            while attempts > 0 {
+                attempts -= 1
+                do {
+                    _ = try await SoulFireAPI.setMovement(instanceId: instanceId, botId: botId, request: request)
+                    return // 成功就退出
+                } catch {
+                    if attempts > 0 {
+                        try? await Task.sleep(for: .milliseconds(200))
+                    }
+                }
+            }
+            // 停止请求全部失败, 兜底直接 reset 整个移动状态
+            if isStop {
+                try? await SoulFireAPI.resetMovement(instanceId: instanceId, botId: botId)
             }
         }
+    }
+
+    /// 强制停止某个轴的移动 (用于松手保障, 带重试 + reset 兜底)
+    @MainActor
+    func forceStop(axis: MovementAxis) {
+        switch axis {
+        case .forward: movement.forward = false
+        case .backward: movement.backward = false
+        case .left: movement.left = false
+        case .right: movement.right = false
+        case .jump: movement.jumping = false
+        case .sneak: movement.sneaking = false
+        case .sprint: movement.sprinting = false
+        }
+        // 停止请求标记 isStop=true, 触发重试 + reset 兜底
+        let req: SetMovementStateRequest
+        switch axis {
+        case .forward:  req = SetMovementStateRequest(forward: false)
+        case .backward: req = SetMovementStateRequest(backward: false)
+        case .left:     req = SetMovementStateRequest(left: false)
+        case .right:    req = SetMovementStateRequest(right: false)
+        case .jump:     req = SetMovementStateRequest(jumping: false)
+        case .sneak:    req = SetMovementStateRequest(sneaking: false)
+        case .sprint:   req = SetMovementStateRequest(sprinting: false)
+        }
+        sendMovementRequest(req, isStop: true)
+    }
+
+    /// App 进入后台 / 页面消失时调用: 强制停止所有方向移动 (防 Bot 自己跑)
+    /// 潜行/疾跑是 toggle 状态, 不重置 (用户可能想保持)
+    @MainActor
+    func emergencyStopDirectionalMovement() {
+        let wasMoving = movement.forward || movement.backward || movement.left || movement.right || movement.jumping
+        guard wasMoving else { return }
+        movement.forward = false
+        movement.backward = false
+        movement.left = false
+        movement.right = false
+        movement.jumping = false
+        // 直接 reset 服务端全部移动状态 (最可靠)
+        let instanceId = self.instanceId
+        let botId = self.botId
+        Task {
+            try? await SoulFireAPI.resetMovement(instanceId: instanceId, botId: botId)
+            // reset 会清掉潜行/疾跑, 如果用户之前开着, 重新发回去
+            if movement.sneaking {
+                try? await SoulFireAPI.setMovement(
+                    instanceId: instanceId, botId: botId,
+                    request: SetMovementStateRequest(sneaking: true)
+                )
+            }
+            if movement.sprinting {
+                try? await SoulFireAPI.setMovement(
+                    instanceId: instanceId, botId: botId,
+                    request: SetMovementStateRequest(sprinting: true)
+                )
+            }
+        }
+        actionMessage = "已紧急停止移动"
     }
 
     @MainActor

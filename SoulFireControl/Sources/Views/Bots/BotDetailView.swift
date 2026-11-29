@@ -5,6 +5,7 @@ import UIKit
 
 struct BotDetailView: View {
     @Environment(AppViewModel.self) private var appVM
+    @Environment(\.scenePhase) private var scenePhase
     let instanceId: String
     let bot: BotListEntry
 
@@ -49,6 +50,16 @@ struct BotDetailView: View {
                 await newVM.loadBot()
                 newVM.startAutoRefresh()
             }
+        }
+        // App 进入后台/ inactive 时紧急停止方向移动, 防止松手事件丢失导致 Bot 自己跑
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active, let vm {
+                vm.emergencyStopDirectionalMovement()
+            }
+        }
+        // 离开页面时也停止方向移动
+        .onDisappear {
+            vm?.emergencyStopDirectionalMovement()
         }
     }
 
@@ -300,11 +311,21 @@ struct BotDetailView: View {
                 )
                 .shadow(color: MCTheme.emerald.opacity(0.3), radius: 6, y: 2)
         )
+        .contentShape(RoundedRectangle(cornerRadius: MCTheme.cornerRadiusSmall))
+        // 双保险松手: onLongPressGesture pressing + DragGesture onEnded
         .onLongPressGesture(minimumDuration: .infinity, pressing: { pressing in
             Task { @MainActor in
-                if pressing { vm.jump() } else { vm.endJump() }
+                if pressing { vm.jump() } else { vm.forceStop(axis: .jump) }
             }
         }, perform: {})
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onEnded { _ in
+                    Task { @MainActor in
+                        vm.forceStop(axis: .jump)
+                    }
+                }
+        )
     }
 
     private func padButton(_ vm: BotDetailViewModel, _ axis: MovementAxis, _ icon: String, _ label: String) -> some View {
@@ -344,11 +365,27 @@ struct BotDetailView: View {
                 )
                 .shadow(color: isActive ? MCTheme.redstone.opacity(0.3) : .clear, radius: 6, y: 2)
         )
+        .contentShape(RoundedRectangle(cornerRadius: MCTheme.cornerRadiusSmall))
+        // 双保险松手检测:
+        // 1. onLongPressGesture pressing 回调 (主)
+        // 2. DragGesture onEnded (备) — 手指拖出按钮范围或抬起时触发 forceStop
         .onLongPressGesture(minimumDuration: .infinity, pressing: { pressing in
             Task { @MainActor in
-                vm.setMovement(axis: axis, active: pressing)
+                if pressing {
+                    vm.setMovement(axis: axis, active: true)
+                } else {
+                    vm.forceStop(axis: axis)
+                }
             }
         }, perform: {})
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onEnded { _ in
+                    Task { @MainActor in
+                        vm.forceStop(axis: axis)
+                    }
+                }
+        )
     }
 
     private func modifierToggle(_ vm: BotDetailViewModel, _ axis: MovementAxis, _ label: String) -> some View {
