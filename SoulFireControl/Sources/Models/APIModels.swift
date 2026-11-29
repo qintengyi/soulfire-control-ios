@@ -258,11 +258,12 @@ struct BotLiveState: Codable, Sendable {
 
 struct BotInventoryStateResponse: Codable, Sendable {
     let layout: ContainerLayout
-    let slots: [InventorySlot]
+    /// slots/var 为 var 以支持操作后本地乐观更新 (点击/丢弃后立即修改副本再赋回)
+    var slots: [InventorySlot]
     /// SoulFire 在无手持物品时省略, 改可选
-    let carriedItem: InventorySlot?
-    /// SoulFire 在未选中快捷栏时省略, 改可选
-    let selectedHotbarSlot: Int?
+    var carriedItem: InventorySlot?
+    /// SoulFire 在未选中快捷栏时省略, 改可选; var 以支持乐观更新
+    var selectedHotbarSlot: Int?
 }
 
 struct ContainerLayout: Codable, Sendable {
