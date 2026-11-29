@@ -332,6 +332,18 @@ struct SetMovementStateRequest: Codable, Sendable {
     var jumping: Bool?
     var sneaking: Bool?
     var sprinting: Bool?
+
+    // SoulFire OpenAPI 的 JSON 字段名是 jump/sneak/sprint (不带 ing)
+    // Swift 属性名保留 jumping/sneaking/sprinting 以匹配 MovementState,
+    // 只通过 CodingKeys 把序列化 key 映射成服务端期望的名称.
+    // 另: OpenAPI 标注 additionalProperties:false, 服务端会忽略未知字段,
+    // 之前发 {"jumping":true} 被当未知字段丢弃, 导致潜行/跳/疾跑完全无效.
+    enum CodingKeys: String, CodingKey {
+        case forward, backward, left, right
+        case jumping = "jump"
+        case sneaking = "sneak"
+        case sprinting = "sprint"
+    }
 }
 
 struct SetFlyingRequest: Codable, Sendable {
