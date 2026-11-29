@@ -387,8 +387,30 @@ final class BotDetailViewModel {
     }
 
     /// 丢弃指定槽位的全部物品 (DROP_ALL) — 乐观更新 + 后台刷新
+    /// 注意: 有 carriedItem 时 DROP_ALL 无效, 需先放下手持物品
     @MainActor
     func dropSlot(_ slot: Int) async {
+        // 如果有 carriedItem, 先放下到空槽位
+        if inventory?.carriedItem != nil {
+            let inv = inventory!
+            let occupiedSlots = Set(inv.slots.map { $0.slot })
+            let emptySlot = (Array(9...44)).first { !occupiedSlots.contains($0) } ?? 9
+            do {
+                let resp = try await SoulFireAPI.clickInventorySlot(
+                    instanceId: instanceId, botId: botId, slot: emptySlot, clickType: "LEFT_CLICK"
+                )
+                if !resp.success {
+                    actionMessage = "需先放下手持物品"
+                    await loadInventory()
+                    return
+                }
+                await loadInventory()
+            } catch {
+                actionMessage = "放下手持物品失败"
+                await loadInventory()
+                return
+            }
+        }
         do {
             let resp = try await SoulFireAPI.clickInventorySlot(
                 instanceId: instanceId, botId: botId, slot: slot, clickType: "DROP_ALL"
@@ -409,21 +431,91 @@ final class BotDetailViewModel {
         }
     }
 
+    /// 通用点击槽位 (支持任意 clickType, 用于穿戴装备等高级操作)
+    @MainActor
+    func clickSlotWithType(_ slot: Int, clickType: String) async {
+        // 如果有 carriedItem 且要执行非 LEFT_CLICK 操作, 先放下 (除非操作本身就是放下)
+        if inventory?.carriedItem != nil && clickType != "LEFT_CLICK" && clickType != "DROP_ALL" && clickType != "DROP_ONE" {
+            let inv = inventory!
+            let occupiedSlots = Set(inv.slots.map { $0.slot })
+            let emptySlot = (Array(9...44)).first { !occupiedSlots.contains($0) } ?? 9
+            do {
+                let resp = try await SoulFireAPI.clickInventorySlot(
+                    instanceId: instanceId, botId: botId, slot: emptySlot, clickType: "LEFT_CLICK"
+                )
+                if !resp.success {
+                    actionMessage = "需先放下手持物品"
+                    await loadInventory()
+                    return
+                }
+                await loadInventory()
+            } catch {
+                actionMessage = "放下手持物品失败"
+                return
+            }
+        }
+        do {
+            let resp = try await SoulFireAPI.clickInventorySlot(
+                instanceId: instanceId, botId: botId, slot: slot, clickType: clickType
+            )
+            if resp.success {
+                actionMessage = "已执行 \(clickType) @ 槽位 \(slot)"
+            } else {
+                actionMessage = resp.error ?? "操作失败"
+            }
+            await loadInventory()
+        } catch {
+            actionMessage = "操作失败：\((error as? APIError)?.localizedDescription ?? "")"
+        }
+    }
+
     /// 一键丢弃背包内所有物品 — 并发请求 + 乐观更新
+    /// 关键: SoulFire 在有 carriedItem (手持物品) 时 DROP_ALL 不执行 (返回 success 但无效果),
+    /// 所以丢弃前必须先放下 carriedItem.
     @MainActor
     func dropAllItems() async {
         guard let inventory = inventory else {
             actionMessage = "背包未加载"
             return
         }
-        let slotsToDrop = inventory.slots.filter { $0.count > 0 }.map { $0.slot }
+
+        isDroppingAll = true
+        defer { isDroppingAll = false }
+
+        // 步骤 1: 如果有 carriedItem, 先找空槽位放下
+        if inventory.carriedItem != nil {
+            actionMessage = "正在放下手持物品…"
+            // 找一个空槽位 (player_inventory 区 9-35 或 hotbar 36-44)
+            let occupiedSlots = Set(inventory.slots.map { $0.slot })
+            let candidateSlots = Array(9...44)
+            let emptySlot = candidateSlots.first { !occupiedSlots.contains($0) } ?? 9
+            do {
+                let resp = try await SoulFireAPI.clickInventorySlot(
+                    instanceId: instanceId, botId: botId, slot: emptySlot, clickType: "LEFT_CLICK"
+                )
+                if !resp.success {
+                    actionMessage = "无法放下手持物品, 丢弃中止"
+                    await loadInventory()
+                    return
+                }
+            } catch {
+                actionMessage = "放下手持物品失败, 丢弃中止"
+                await loadInventory()
+                return
+            }
+            // 重新拉取背包获取最新 slots 列表 (carriedItem 已放下)
+            await loadInventory()
+        }
+
+        guard let inv = inventory else {
+            actionMessage = "背包未加载"
+            return
+        }
+        let slotsToDrop = inv.slots.filter { $0.count > 0 }.map { $0.slot }
         guard !slotsToDrop.isEmpty else {
             actionMessage = "背包为空, 无可丢弃物品"
             return
         }
-
-        isDroppingAll = true
-        defer { isDroppingAll = false }
 
         // 乐观更新: 本地立即清空所有有物品的槽位
         if var inv = self.inventory {
@@ -432,7 +524,7 @@ final class BotDetailViewModel {
         }
         actionMessage = "正在并发丢弃 \(slotsToDrop.count) 个槽位…"
 
-        // 并发丢弃所有槽位 (而非串行, 大幅降低延迟)
+        // 步骤 2: 并发丢弃所有槽位
         let instanceId = self.instanceId
         let botId = self.botId
         await withTaskGroup(of: Bool.self) { group in
@@ -460,6 +552,66 @@ final class BotDetailViewModel {
 
         // 后台静默刷新完整背包确保状态一致
         refreshInventorySilently()
+    }
+
+    /// 放下当前手持物品 (carriedItem) 到指定空槽位
+    @MainActor
+    func putDownCarriedItem() async {
+        guard let inv = inventory, inv.carriedItem != nil else {
+            actionMessage = "没有手持物品"
+            return
+        }
+        let occupiedSlots = Set(inv.slots.map { $0.slot })
+        let emptySlot = (Array(9...44)).first { !occupiedSlots.contains($0) } ?? 9
+        do {
+            let resp = try await SoulFireAPI.clickInventorySlot(
+                instanceId: instanceId, botId: botId, slot: emptySlot, clickType: "LEFT_CLICK"
+            )
+            if resp.success {
+                actionMessage = "已放下 \(inv.carriedItem?.shortItemName ?? "手持物品")"
+            } else {
+                actionMessage = resp.error ?? "放下失败"
+            }
+            await loadInventory()
+        } catch {
+            actionMessage = "放下失败：\((error as? APIError)?.localizedDescription ?? "")"
+        }
+    }
+
+    /// 丢弃当前手持物品 (carriedItem) 直接扔掉
+    @MainActor
+    func dropCarriedItem() async {
+        guard let inv = inventory, inv.carriedItem != nil else {
+            actionMessage = "没有手持物品"
+            return
+        }
+        // carriedItem 的 slot 是 -1, 用 DROP_ONE 点击 carriedItem 对应的原始槽位不适用
+        // 实际做法: 先放下到空槽位, 再 DROP_ALL 那个槽位
+        let occupiedSlots = Set(inv.slots.map { $0.slot })
+        let emptySlot = (Array(9...44)).first { !occupiedSlots.contains($0) } ?? 9
+        do {
+            // 先放下
+            let resp1 = try await SoulFireAPI.clickInventorySlot(
+                instanceId: instanceId, botId: botId, slot: emptySlot, clickType: "LEFT_CLICK"
+            )
+            if !resp1.success {
+                actionMessage = "丢弃手持物品失败"
+                await loadInventory()
+                return
+            }
+            // 再 DROP_ALL 那个槽位
+            let resp2 = try await SoulFireAPI.clickInventorySlot(
+                instanceId: instanceId, botId: botId, slot: emptySlot, clickType: "DROP_ALL"
+            )
+            if resp2.success {
+                actionMessage = "已丢弃 \(inv.carriedItem?.shortItemName ?? "手持物品")"
+            } else {
+                actionMessage = resp2.error ?? "丢弃失败"
+            }
+            await loadInventory()
+        } catch {
+            actionMessage = "丢弃失败：\((error as? APIError)?.localizedDescription ?? "")"
+        }
     }
 }
 

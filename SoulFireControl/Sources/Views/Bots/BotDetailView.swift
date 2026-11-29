@@ -526,6 +526,8 @@ struct InventorySheet: View {
     let vm: BotDetailViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var showDropAllConfirm = false
+    @State private var slotActionTarget: Int? = nil
+    @State private var showSlotActions = false
 
     var body: some View {
         NavigationStack {
@@ -543,6 +545,11 @@ struct InventorySheet: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 60)
                     } else if let inventory = vm.inventory {
+                        // 手持物品栏 (carriedItem) — 如果有, 显示并提供放下/丢弃
+                        if let carried = inventory.carriedItem {
+                            carriedItemBar(carried)
+                        }
+
                         // 操作栏: 丢弃全部
                         if !inventory.slots.isEmpty {
                             HStack(spacing: 10) {
@@ -588,10 +595,15 @@ struct InventorySheet: View {
                             )
                         }
 
+                        // 背包网格 — 点击=LEFT_CLICK, 长按=操作菜单
                         InventoryGrid(
                             inventory: inventory,
                             onSlotClick: { slot in Task { await vm.clickSlot(slot) } },
-                            onSlotDrop: { slot in Task { await vm.dropSlot(slot) } }
+                            onSlotDrop: { slot in Task { await vm.dropSlot(slot) } },
+                            onSlotLongPress: { slot in
+                                slotActionTarget = slot
+                                showSlotActions = true
+                            }
                         )
                     } else {
                         VStack(spacing: 12) {
@@ -656,6 +668,98 @@ struct InventorySheet: View {
         } message: {
             Text("将从背包中丢弃所有槽位的全部物品，此操作不可撤销。")
         }
+        // 槽位操作菜单 (长按槽位触发)
+        .confirmationDialog(
+            slotActionTarget.map { "槽位 \($0) 操作" } ?? "操作",
+            isPresented: $showSlotActions,
+            titleVisibility: .visible
+        ) {
+            if let slot = slotActionTarget {
+                Button("左键点击 (拿起/放下)") { Task { await vm.clickSlotWithType(slot, clickType: "LEFT_CLICK") } }
+                Button("右键点击 (分一半)") { Task { await vm.clickSlotWithType(slot, clickType: "RIGHT_CLICK") } }
+                Button("Shift+左键 (快速移动/穿戴装备)") { Task { await vm.clickSlotWithType(slot, clickType: "SHIFT_LEFT_CLICK") } }
+                Button("中键点击 (复制创造模式)") { Task { await vm.clickSlotWithType(slot, clickType: "MIDDLE_CLICK") } }
+                Button("丢弃一个 (DROP_ONE)") { Task { await vm.clickSlotWithType(slot, clickType: "DROP_ONE") } }
+                Button("丢弃全部 (DROP_ALL)", role: .destructive) { Task { await vm.dropSlot(slot) } }
+                Button("取消", role: .cancel) {}
+            }
+        }
+    }
+
+    /// 手持物品栏 (carriedItem) — 显示当前拿在手里的物品, 提供放下/丢弃
+    @ViewBuilder
+    private func carriedItemBar(_ carried: InventorySlot) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "hand.point.up.fill")
+                .font(.system(size: 14))
+                .foregroundStyle(MCTheme.gold)
+            Text("手持")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(MCTheme.textSecondary)
+
+            // 物品图标
+            ZStack {
+                RoundedRectangle(cornerRadius: MCTheme.cornerRadiusTiny, style: .continuous)
+                    .fill(MCTheme.gold.opacity(0.15))
+                    .frame(width: 32, height: 32)
+                if let iconData = carried.iconBase64,
+                   let uiImage = UIImage(data: Data(base64Encoded: iconData) ?? Data()) {
+                    Image(uiImage: uiImage)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 24, height: 24)
+                } else {
+                    Text(String(carried.shortItemName.prefix(3)))
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(MCTheme.textSecondary)
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: MCTheme.cornerRadiusTiny, style: .continuous)
+                    .strokeBorder(MCTheme.gold.opacity(0.5), lineWidth: 0.5)
+            )
+
+            Text("\(carried.shortItemName) x\(carried.count)")
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundStyle(MCTheme.textPrimary)
+
+            Spacer()
+
+            // 放下按钮
+            Button {
+                Task { await vm.putDownCarriedItem() }
+            } label: {
+                Text("放下")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(MCTheme.mcButton(MCTheme.emerald.opacity(0.85)))
+            }
+            .buttonStyle(.plain)
+
+            // 丢弃按钮
+            Button(role: .destructive) {
+                Task { await vm.dropCarriedItem() }
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white)
+                    .padding(6)
+                    .background(MCTheme.mcButton(MCTheme.redstone.opacity(0.85)))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: MCTheme.cornerRadiusSmall, style: .continuous)
+                .fill(MCTheme.gold.opacity(0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: MCTheme.cornerRadiusSmall, style: .continuous)
+                        .strokeBorder(MCTheme.gold.opacity(0.3), lineWidth: 0.5)
+                )
+        )
     }
 }
 
@@ -665,6 +769,7 @@ struct InventoryGrid: View {
     let inventory: BotInventoryStateResponse
     var onSlotClick: (Int) -> Void
     var onSlotDrop: ((Int) -> Void)?
+    var onSlotLongPress: ((Int) -> Void)?
 
     /// 按 region 渲染每个区域
     var body: some View {
@@ -796,6 +901,10 @@ struct InventoryGrid: View {
         }
         .onTapGesture {
             if clickable, let item { onSlotClick(item.slot) }
+        }
+        // 长按槽位 = 操作菜单 (穿戴装备/右键/丢弃等)
+        .onLongPressGesture {
+            if clickable, let item { onSlotLongPress?(item.slot) }
         }
     }
 
