@@ -507,7 +507,7 @@ final class BotDetailViewModel {
             await loadInventory()
         }
 
-        guard let inv = inventory else {
+        guard let inv = self.inventory else {
             actionMessage = "背包未加载"
             return
         }
