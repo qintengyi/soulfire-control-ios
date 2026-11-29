@@ -156,11 +156,15 @@ enum SoulFireAPI {
     }
 
     static func clickInventorySlot(instanceId: String, botId: String, slot: Int, clickType: String) async throws -> BotInventoryClickResponse {
-        struct ClickBody: Encodable { let clickType: String }
+        // OpenAPI: hotbarSlot 是 required 字段 (用于 SWAP_HOTBAR), 其他 clickType 传 0 忽略
+        struct ClickBody: Encodable {
+            let clickType: String
+            let hotbarSlot: Int
+        }
         return try await client.request(
             "/v1/instances/\(instanceId)/bots/\(botId)/inventory/slots/\(slot):click",
             method: .post,
-            body: ClickBody(clickType: clickType),
+            body: ClickBody(clickType: clickType, hotbarSlot: 0),
             as: BotInventoryClickResponse.self
         )
     }

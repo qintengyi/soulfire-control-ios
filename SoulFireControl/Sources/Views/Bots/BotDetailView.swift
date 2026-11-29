@@ -520,9 +520,15 @@ struct InventorySheet: View {
                                     showDropAllConfirm = true
                                 } label: {
                                     HStack(spacing: 5) {
-                                        Image(systemName: "trash.fill")
-                                            .font(.system(size: 12))
-                                        Text("丢弃所有物品")
+                                        if vm.isDroppingAll {
+                                            ProgressView()
+                                                .tint(.white)
+                                                .controlSize(.small)
+                                        } else {
+                                            Image(systemName: "trash.fill")
+                                                .font(.system(size: 12))
+                                        }
+                                        Text(vm.isDroppingAll ? "丢弃中…" : "丢弃所有物品")
                                             .font(.system(size: 13, weight: .bold))
                                     }
                                     .foregroundStyle(.white)
@@ -531,6 +537,7 @@ struct InventorySheet: View {
                                     .background(MCTheme.mcButton(MCTheme.redstone.opacity(0.9)))
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(vm.isDroppingAll)
                             }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 10)
