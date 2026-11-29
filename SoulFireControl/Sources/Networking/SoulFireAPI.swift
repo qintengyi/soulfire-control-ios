@@ -169,6 +169,25 @@ enum SoulFireAPI {
         )
     }
 
+    /// 语义化批量丢弃 (InventoryService TossItems, schema 2.11.0)
+    /// 服务端在单个控制任务内一次丢完所有匹配物品, 客户端只需一次往返;
+    /// 相比逐槽 DROP_ALL 点击 (每个点击都是独立控制任务, 会被其他任务顶掉且仍返回 success),
+    /// 原子 toss 彻底解决"只丢得部分物品"的问题。
+    /// 注意: 光标有手持物品时服务端会拒绝, 需先点击 slot=-999 丢出手持物品。
+    static func tossItems(instanceId: String, botId: String, count: Int) async throws {
+        let _: TossItemsResponse = try await client.request(
+            "/v1/inventory:toss",
+            method: .post,
+            body: TossItemsBody(
+                scope: InventoryScopeBody(instanceId: instanceId, botId: botId),
+                selector: TossItemSelectorBody(),
+                count: count,
+                expectedRevision: "0"
+            ),
+            as: TossItemsResponse.self
+        )
+    }
+
     // MARK: 账号
 
     static func addAccount(instanceId: String, account: MinecraftAccount) async throws {

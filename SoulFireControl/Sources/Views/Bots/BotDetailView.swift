@@ -593,6 +593,13 @@ struct InventorySheet: View {
                                             .strokeBorder(MCTheme.redstone.opacity(0.2), lineWidth: 0.5)
                                     )
                             )
+                            // 一键丢弃进度实时反馈
+                            if vm.isDroppingAll, let msg = vm.actionMessage {
+                                Text(msg)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(MCTheme.textTertiary)
+                                    .padding(.horizontal, 16)
+                            }
                         }
 
                         // 背包网格 — 点击=LEFT_CLICK, 长按=操作菜单
@@ -800,7 +807,7 @@ struct InventoryGrid: View {
             if !inventory.slots.isEmpty {
                 Divider().background(MCTheme.surfaceRaised.opacity(0.5))
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("物品清单 (点击物品行可丢弃)")
+                    Text("物品清单 (点垃圾桶丢弃整组)")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(MCTheme.textTertiary)
                     ForEach(inventory.slots, id: \.slot) { slot in

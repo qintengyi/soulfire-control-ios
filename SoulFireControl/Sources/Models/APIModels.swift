@@ -305,6 +305,37 @@ struct BotInventoryClickResponse: Codable, Sendable {
     let error: String?
 }
 
+// MARK: - 语义化批量丢弃 (InventoryService /v1/inventory:toss, schema 2.11.0)
+// 服务端在单个控制任务内完成所有丢弃点击, 不会被并发控制任务顶掉 (逐槽点击会被 replace 语义静默丢弃)
+
+struct InventoryScopeBody: Codable, Sendable {
+    let instanceId: String
+    let botId: String
+}
+
+/// 空选择器 = 匹配背包内所有物品
+/// (服务端 matches() 对未设置的字段直接放行, 全空 = 全匹配)
+struct TossItemSelectorBody: Codable, Sendable {}
+
+/// toss 请求体
+/// - count 必须满足 0 < count <= 服务端当前可用物品总数, 否则返回
+///   FAILED_PRECONDITION ("Only N matching items are available"), 客户端重拉背包重试即可
+/// - 光标有手持物品时直接失败 ("Semantic inventory operations require an empty cursor"),
+///   需先通过点击 slot=-999 把手持物品丢出
+/// - expectedRevision 传 "0" = 跳过乐观锁检查 (uint64 经 JSON-transcoding 序列化为字符串)
+struct TossItemsBody: Codable, Sendable {
+    let scope: InventoryScopeBody
+    let selector: TossItemSelectorBody
+    let count: Int
+    let expectedRevision: String
+}
+
+/// toss 响应 (actionId + 操作后容器快照)
+/// 快照结构与现有背包 UI 模型不同, 故意不解码, 操作后统一用 GET /inventory 拉全量布局
+struct TossItemsResponse: Codable, Sendable {
+    let actionId: String?
+}
+
 // MARK: - 操作请求体
 
 struct SetBotsDesiredStateRequest: Codable, Sendable {

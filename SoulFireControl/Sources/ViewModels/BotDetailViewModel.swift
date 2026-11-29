@@ -371,18 +371,49 @@ final class BotDetailViewModel {
                 actionMessage = resp.error ?? "点击失败"
             } else {
                 actionMessage = "已点击槽位 \(slot)"
-                // 本地乐观更新: 如果是 DROP_ALL, 本地立即清空该槽位数量
-                if clickType == "DROP_ALL", var inv = inventory {
-                    if let idx = inv.slots.firstIndex(where: { $0.slot == slot }) {
-                        inv.slots.remove(at: idx)
-                        inventory = inv
+                // 本地乐观更新 (立即反馈, 后台刷新纠正偏差):
+                // DROP_ALL 清空该槽位; LEFT_CLICK 模拟拿起/放下/交换
+                if var inv = inventory {
+                    if clickType == "DROP_ALL" {
+                        inv.slots.removeAll { $0.slot == slot }
+                    } else if clickType == "LEFT_CLICK" {
+                        applyLeftClickOptimistic(slot: slot, to: &inv)
                     }
+                    inventory = inv
                 }
             }
             // 后台静默刷新完整背包 (不阻塞 UI)
             refreshInventorySilently()
         } catch {
             actionMessage = "点击失败：\((error as? APIError)?.localizedDescription ?? "")"
+        }
+    }
+
+    /// LEFT_CLICK 乐观模拟: 光标拿起 / 放下 / 与槽位交换
+    /// carriedItem 的槽位约定为 -1 (服务端 schema: "For carried items: -1 is used")
+    private func applyLeftClickOptimistic(slot: Int, to inv: inout BotInventoryStateResponse) {
+        func reslot(_ item: InventorySlot, _ newSlot: Int) -> InventorySlot {
+            InventorySlot(
+                slot: newSlot, itemId: item.itemId, count: item.count,
+                displayName: item.displayName, iconBase64: item.iconBase64, iconMimeType: item.iconMimeType
+            )
+        }
+        let idx = inv.slots.firstIndex(where: { $0.slot == slot })
+        if let carried = inv.carriedItem {
+            if let idx {
+                // 交换: 光标 <-> 槽位
+                let old = inv.slots[idx]
+                inv.slots[idx] = reslot(carried, slot)
+                inv.carriedItem = reslot(old, -1)
+            } else {
+                // 放下到空槽位
+                inv.slots.append(reslot(carried, slot))
+                inv.carriedItem = nil
+            }
+        } else if let idx {
+            // 从槽位拿起
+            inv.carriedItem = reslot(inv.slots[idx], -1)
+            inv.slots.remove(at: idx)
         }
     }
 
@@ -471,13 +502,21 @@ final class BotDetailViewModel {
         }
     }
 
-    /// 一键丢弃背包内所有物品 — 串行执行 + 乐观更新
-    /// 关键: SoulFire 背包是服务端有状态的状态机, 并发 DROP_ALL 会互相干扰导致部分丢失.
-    /// 必须串行执行, 但 UI 已乐观更新 (立即清空显示), 用户不会觉得卡.
-    /// 同时: 有 carriedItem 时 DROP_ALL 不执行, 需先放下.
+    /// 一键丢弃背包内所有物品 — 原子 toss 方案
+    ///
+    /// 根因: 逐槽串行 DROP_ALL 时, 每次点击都是独立控制任务 (服务端 replace 语义),
+    /// 排队中的点击会被其他控制任务顶掉且服务端仍返回 success, 导致"只丢得部分物品";
+    /// 同时 N 次网络往返造成秒级延迟, 期间丢出的物品还可能被 Bot 重新捡回。
+    ///
+    /// 修复: 改用 InventoryService 的 /v1/inventory:toss —
+    /// 1. 抬头再丢 (物品沿视线飞远, 防止落回脚下被捡回, 丢完恢复视角)
+    /// 2. 先丢出光标手持物品 (toss 要求空光标)
+    /// 3. 服务端单个控制任务内原子丢完全部物品, 只花一次往返
+    /// 4. 丢完自动校验, 有残留 (被捡回/计数竞争) 再来一轮, 最多 4 轮
+    /// 5. 旧版服务器无此接口 (404) 时自动回退逐槽丢弃
     @MainActor
     func dropAllItems() async {
-        guard let inventory = inventory else {
+        guard inventory != nil else {
             actionMessage = "背包未加载"
             return
         }
@@ -485,33 +524,85 @@ final class BotDetailViewModel {
         isDroppingAll = true
         defer { isDroppingAll = false }
 
-        // 步骤 1: 如果有 carriedItem, 先找空槽位放下
-        if inventory.carriedItem != nil {
-            actionMessage = "正在放下手持物品…"
-            let occupiedSlots = Set(inventory.slots.map { $0.slot })
-            let emptySlot = (Array(9...44)).first { !occupiedSlots.contains($0) } ?? 9
-            do {
-                let resp = try await SoulFireAPI.clickInventorySlot(
-                    instanceId: instanceId, botId: botId, slot: emptySlot, clickType: "LEFT_CLICK"
-                )
-                if !resp.success {
-                    actionMessage = "无法放下手持物品, 丢弃中止"
-                    await loadInventory()
-                    return
-                }
-            } catch {
-                actionMessage = "放下手持物品失败, 丢弃中止"
-                await loadInventory()
-                return
-            }
-            // 重新拉取背包获取最新 slots 列表 (carriedItem 已放下)
-            await loadInventory()
+        // 步骤 1: 抬头 (pitch=-50, 物品沿视线抛出可飞出捡拾范围), 记住原视角用于恢复
+        let originalYaw = liveState?.yRot
+        let originalPitch = liveState?.xRot
+        if let yaw = originalYaw, let pitch = originalPitch {
+            try? await SoulFireAPI.setRotation(instanceId: instanceId, botId: botId, yaw: yaw, pitch: -50)
         }
 
-        guard let inv = self.inventory else {
-            actionMessage = "背包未加载"
+        // 步骤 2: 丢出光标手持物品 (toss 要求空光标)
+        if inventory?.carriedItem != nil {
+            _ = await dropCarriedItemInternal()
+        }
+
+        // 步骤 3: 原子 toss + 校验重试 (最多 4 轮)
+        var tossedSuccess = false
+        var serverHasToss = true
+        for _ in 0..<4 {
+            // 每轮重新拉背包统计物品总数 (toss 要求 count 与服务端可用数一致)
+            guard let inv = try? await SoulFireAPI.getInventory(instanceId: instanceId, botId: botId) else {
+                actionMessage = "读取背包失败, 丢弃中止"
+                await restoreRotation(yaw: originalYaw, pitch: originalPitch)
+                return
+            }
+            inventory = inv
+            let total = inv.slots.reduce(0) { $0 + $1.count }
+            if total == 0 { break }
+
+            actionMessage = "正在丢弃 \(total) 件物品…"
+            do {
+                try await SoulFireAPI.tossItems(instanceId: instanceId, botId: botId, count: total)
+                tossedSuccess = true
+                // 本轮成功, 进入下一轮校验 (被 Bot 捡回的物品会再次出现, 再丢一轮)
+            } catch let e as APIError {
+                if case .httpError(404, _) = e {
+                    // 旧版服务器没有 /v1/inventory:toss
+                    serverHasToss = false
+                    break
+                }
+                if e.localizedDescription.contains("empty cursor") {
+                    // 光标又被占用了 (并发操作竞争) → 再清一次, 下轮重试
+                    _ = await dropCarriedItemInternal()
+                }
+                // count 竞争 ("Only N available") / 其他错误 → 下轮用新状态重试
+            } catch {
+                // 网络错误 → 下轮重试
+            }
+        }
+
+        // 步骤 4: 旧服务器回退 — 逐槽串行 DROP_ALL
+        if !serverHasToss {
+            actionMessage = "服务器不支持批量丢弃接口, 改用逐槽丢弃…"
+            await dropAllItemsLegacy()
+            await restoreRotation(yaw: originalYaw, pitch: originalPitch)
             return
         }
+
+        // 步骤 5: 最终同步背包 + 汇报结果
+        await loadInventory()
+        let remaining = inventory?.slots.reduce(0) { $0 + $1.count } ?? 0
+        if remaining == 0 {
+            actionMessage = "已丢弃全部物品"
+        } else if tossedSuccess {
+            actionMessage = "丢弃完成, 剩余 \(remaining) 件 (部分物品可能被 Bot 重新捡回)"
+        } else {
+            actionMessage = "丢弃失败, 物品未变化, 请重试"
+        }
+        await restoreRotation(yaw: originalYaw, pitch: originalPitch)
+    }
+
+    /// 恢复丢弃前的视角 (丢弃时会先抬头防止物品被捡回)
+    @MainActor
+    private func restoreRotation(yaw: Double?, pitch: Double?) async {
+        guard let yaw, let pitch else { return }
+        try? await SoulFireAPI.setRotation(instanceId: instanceId, botId: botId, yaw: yaw, pitch: pitch)
+    }
+
+    /// 兼容旧版服务器的逐槽串行丢弃 (无 /v1/inventory:toss 时使用)
+    @MainActor
+    private func dropAllItemsLegacy() async {
+        guard let inv = inventory else { return }
         let slotsToDrop = inv.slots.filter { $0.count > 0 }.map { $0.slot }
         guard !slotsToDrop.isEmpty else {
             actionMessage = "背包为空, 无可丢弃物品"
@@ -523,14 +614,8 @@ final class BotDetailViewModel {
             inv.slots.removeAll { $0.count > 0 }
             self.inventory = inv
         }
-        actionMessage = "正在丢弃 \(slotsToDrop.count) 个槽位 (0/\(slotsToDrop.count))…"
 
-        // 步骤 2: 串行丢弃所有槽位 (服务端背包是有状态状态机, 必须串行)
-        let instanceId = self.instanceId
-        let botId = self.botId
         var failed = 0
-        var done = 0
-        let total = slotsToDrop.count
         for slot in slotsToDrop {
             do {
                 let resp = try await SoulFireAPI.clickInventorySlot(
@@ -542,19 +627,12 @@ final class BotDetailViewModel {
             } catch {
                 failed += 1
             }
-            done += 1
-            // 每丢弃一个更新进度 (但不要太频繁刷 UI, 每3个或最后一个更新)
-            if done == total || done % 3 == 0 {
-                actionMessage = "正在丢弃 (\(done)/\(total))…"
-            }
         }
 
+        await loadInventory()
         actionMessage = failed == 0
-            ? "已丢弃全部 \(total) 个槽位物品"
-            : "丢弃完成, \(failed)/\(total) 个失败"
-
-        // 后台静默刷新完整背包确保状态一致
-        refreshInventorySilently()
+            ? "已丢弃 \(slotsToDrop.count) 个槽位物品"
+            : "丢弃完成, \(failed)/\(slotsToDrop.count) 个失败"
     }
 
     /// 放下当前手持物品 (carriedItem) 到指定空槽位
@@ -589,46 +667,63 @@ final class BotDetailViewModel {
         }
     }
 
-    /// 丢弃当前手持物品 (carriedItem) 直接扔掉
+    /// 丢弃当前手持物品 (carriedItem) 直接扔出
     @MainActor
     func dropCarriedItem() async {
-        guard let inv = inventory, inv.carriedItem != nil else {
+        guard inventory?.carriedItem != nil else {
             actionMessage = "没有手持物品"
             return
         }
-        // carriedItem 的 slot 是 -1, 用 DROP_ONE 点击 carriedItem 对应的原始槽位不适用
-        // 实际做法: 先放下到空槽位, 再 DROP_ALL 那个槽位
+        let name = inventory?.carriedItem?.shortItemName ?? "手持物品"
+        if await dropCarriedItemInternal() {
+            actionMessage = "已丢弃 \(name)"
+        } else {
+            actionMessage = "丢弃手持物品失败"
+        }
+        refreshInventorySilently()
+    }
+
+    /// 丢出光标手持物品的内部实现 — 优先点击背包外 (slot=-999) 一步丢出整组;
+    /// 失败时回退到旧版两步 (放下到空槽位再 DROP_ALL)。
+    /// 一键丢弃流程也会调用 (toss 接口要求空光标)。
+    @MainActor
+    private func dropCarriedItemInternal() async -> Bool {
+        guard let inv = inventory, inv.carriedItem != nil else { return true }
+
+        // 首选: 点击背包外 (slot=-999) = 丢出整组手持物品, 一次往返
+        // (OpenAPI 明确支持: "Special value: -999 for clicking outside the inventory (dropping items)")
+        do {
+            let resp = try await SoulFireAPI.clickInventorySlot(
+                instanceId: instanceId, botId: botId, slot: -999, clickType: "LEFT_CLICK"
+            )
+            if resp.success {
+                // 乐观更新: 本地立即清掉 carriedItem
+                if var inv2 = self.inventory { inv2.carriedItem = nil; self.inventory = inv2 }
+                return true
+            }
+        } catch {
+            // 走旧版回退
+        }
+
+        // 回退: 先放下到空槽位, 再 DROP_ALL 那个槽位 (旧版语义, 两次往返)
         let occupiedSlots = Set(inv.slots.map { $0.slot })
         let emptySlot = (Array(9...44)).first { !occupiedSlots.contains($0) } ?? 9
-        let carriedName = inv.carriedItem?.shortItemName ?? "手持物品"
         do {
-            // 先放下
             let resp1 = try await SoulFireAPI.clickInventorySlot(
                 instanceId: instanceId, botId: botId, slot: emptySlot, clickType: "LEFT_CLICK"
             )
-            if !resp1.success {
-                actionMessage = "丢弃手持物品失败"
-                refreshInventorySilently()
-                return
-            }
-            // 再 DROP_ALL 那个槽位
+            guard resp1.success else { return false }
             let resp2 = try await SoulFireAPI.clickInventorySlot(
                 instanceId: instanceId, botId: botId, slot: emptySlot, clickType: "DROP_ALL"
             )
             if resp2.success {
-                actionMessage = "已丢弃 \(carriedName)"
-                // 乐观更新: 本地清空 carriedItem
-                if var inv2 = self.inventory {
-                    inv2.carriedItem = nil
-                    self.inventory = inv2
-                }
-            } else {
-                actionMessage = resp2.error ?? "丢弃失败"
+                if var inv2 = self.inventory { inv2.carriedItem = nil; self.inventory = inv2 }
+                return true
             }
-            refreshInventorySilently()
         } catch {
-            actionMessage = "丢弃失败：\((error as? APIError)?.localizedDescription ?? "")"
+            return false
         }
+        return false
     }
 }
 
