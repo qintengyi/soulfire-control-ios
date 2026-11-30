@@ -285,7 +285,8 @@ struct SlotRegion: Codable, Sendable {
 }
 
 struct InventorySlot: Codable, Sendable, Identifiable {
-    let slot: Int
+    /// var 以支持本地乐观更新 (放下手持物品时需要改槽位号)
+    var slot: Int
     let itemId: String
     let count: Int
     let displayName: String?

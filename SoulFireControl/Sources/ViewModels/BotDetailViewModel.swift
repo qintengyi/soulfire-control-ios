@@ -24,6 +24,8 @@ final class BotDetailViewModel {
     var isLoadingInventory = false
     /// 一键丢弃进行中 (用于 UI 显示进度)
     var isDroppingAll = false
+    /// 待执行的后台背包刷新任务 (防抖用)
+    @ObservationIgnored private var pendingInventoryRefresh: Task<Void, Never>?
 
     var isLoading = false
     var errorMessage: String?
@@ -346,14 +348,25 @@ final class BotDetailViewModel {
     }
 
     /// 后台静默刷新背包 (不阻塞 UI, 不显示 loading, 用于操作后同步状态)
+    ///
+    /// 关键: GET /inventory 的响应带 base64 渲染图标 (50~150KB/次)。
+    /// 若每次点击都立即拉全量, 快速连点时多个大响应并发挤占带宽,
+    /// 后续操作反而变慢 —— 这正是"点了有延迟"的来源之一。
+    /// 因此做 500ms 防抖: 连续操作期间只保留最后一次刷新,
+    /// 并取消尚未发出的前序刷新, 保证任意时刻最多一个在途。
     @MainActor
     private func refreshInventorySilently() {
-        let instanceId = self.instanceId
-        let botId = self.botId
-        Task { [weak self] in
+        pendingInventoryRefresh?.cancel()
+        pendingInventoryRefresh = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            guard let self else { return }
+            let instanceId = self.instanceId
+            let botId = self.botId
             do {
                 let inv = try await SoulFireAPI.getInventory(instanceId: instanceId, botId: botId)
-                await MainActor.run { self?.inventory = inv }
+                guard !Task.isCancelled else { return }
+                self.inventory = inv
             } catch {
                 // 静默
             }

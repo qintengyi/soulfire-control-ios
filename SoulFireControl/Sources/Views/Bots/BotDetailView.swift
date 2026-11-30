@@ -284,8 +284,14 @@ struct BotDetailView: View {
         .mcCard()
     }
 
-    /// 跳跃按钮: 长按 = 持续跳跃 (空格键语义), 松手停止
+    /// 跳跃按钮: 按住 = 持续跳跃 (空格键语义), 抬起停止
     /// SoulFire OpenAPI: "When held, the bot will jump repeatedly."
+    ///
+    /// 手势: 只用单个 DragGesture(minimumDistance: 0) —
+    /// onChanged 在触摸瞬间触发 (按下立即生效, 无手势仲裁延迟),
+    /// onEnded 在手指抬起时触发 (即使手指已滑出按钮范围也能停止)。
+    /// 之前 onLongPressGesture + DragGesture 双手势叠加,
+    /// SwiftUI 需在两个手势间仲裁, 按下回调被拖慢且时序不稳, 表现为操作延迟。
     private func jumpButton(_ vm: BotDetailViewModel) -> some View {
         let isActive = vm.movement.jumping
         return VStack(spacing: 3) {
@@ -312,18 +318,20 @@ struct BotDetailView: View {
                 .shadow(color: MCTheme.emerald.opacity(0.3), radius: 6, y: 2)
         )
         .contentShape(RoundedRectangle(cornerRadius: MCTheme.cornerRadiusSmall))
-        // 双保险松手: onLongPressGesture pressing + DragGesture onEnded
-        .onLongPressGesture(minimumDuration: .infinity, pressing: { pressing in
-            Task { @MainActor in
-                if pressing { vm.jump() } else { vm.forceStop(axis: .jump) }
-            }
-        }, perform: {})
-        .gesture(
+        // highPriorityGesture: 手势完整归按钮所有, 不会被父级 ScrollView 抢走,
+        // 保证 onEnded (抬起) 事件不丢失 — 从根源上杜绝"松手后 Bot 一直走"。
+        // (代价: 从按钮上开始拖动不能滚动页面, 方向键本就应如此)
+        .highPriorityGesture(
             DragGesture(minimumDistance: 0)
-                .onEnded { _ in
-                    Task { @MainActor in
-                        vm.forceStop(axis: .jump)
+                .onChanged { _ in
+                    // 触摸按下: 只在未激活时发送 (onChanged 会连续触发, 防重发)
+                    if !vm.movement.jumping {
+                        vm.jump()
                     }
+                }
+                .onEnded { _ in
+                    // 手指抬起: 停止跳跃
+                    vm.forceStop(axis: .jump)
                 }
         )
     }
@@ -366,24 +374,30 @@ struct BotDetailView: View {
                 .shadow(color: isActive ? MCTheme.redstone.opacity(0.3) : .clear, radius: 6, y: 2)
         )
         .contentShape(RoundedRectangle(cornerRadius: MCTheme.cornerRadiusSmall))
-        // 双保险松手检测:
-        // 1. onLongPressGesture pressing 回调 (主)
-        // 2. DragGesture onEnded (备) — 手指拖出按钮范围或抬起时触发 forceStop
-        .onLongPressGesture(minimumDuration: .infinity, pressing: { pressing in
-            Task { @MainActor in
-                if pressing {
-                    vm.setMovement(axis: axis, active: true)
-                } else {
-                    vm.forceStop(axis: axis)
-                }
-            }
-        }, perform: {})
-        .gesture(
+        // 单手势方案 + highPriorityGesture:
+        // - onChanged 触摸瞬间触发 → 按下立即生效, 无双手势仲裁延迟
+        // - onEnded 手指抬起必达 (手势不被 ScrollView 抢走, 滑出范围也有效)
+        // - 兜底: scenePhase 变化 / 离开页面时 emergencyStop 仍生效
+        .highPriorityGesture(
             DragGesture(minimumDistance: 0)
-                .onEnded { _ in
-                    Task { @MainActor in
-                        vm.forceStop(axis: axis)
+                .onChanged { _ in
+                    // 只在未激活时发送 (onChanged 会连续触发, 防重发)
+                    let currentlyActive: Bool
+                    switch axis {
+                    case .forward: currentlyActive = vm.movement.forward
+                    case .backward: currentlyActive = vm.movement.backward
+                    case .left: currentlyActive = vm.movement.left
+                    case .right: currentlyActive = vm.movement.right
+                    case .jump: currentlyActive = vm.movement.jumping
+                    case .sneak: currentlyActive = vm.movement.sneaking
+                    case .sprint: currentlyActive = vm.movement.sprinting
                     }
+                    if !currentlyActive {
+                        vm.setMovement(axis: axis, active: true)
+                    }
+                }
+                .onEnded { _ in
+                    vm.forceStop(axis: axis)
                 }
         )
     }
