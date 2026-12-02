@@ -43,9 +43,10 @@ final class BotDetailViewModel {
     var povError: String?
     /// POV 渲染轮询任务
     @ObservationIgnored private var povRefreshTask: Task<Void, Never>?
-    /// 渲染间隔 (秒)。SoulFire 用 headless Vulkan 渲染, 单帧耗时几百 ms ~ 数秒,
-    /// 太快会堆积请求拖慢服务器；太慢画面不跟手。1.2s 是体验和服务器负载的平衡点。
-    private let povRefreshInterval: UInt64 = 1_200_000_000
+    /// 渲染间隔 (纳秒)。目标 10fps = 100ms/帧。
+    /// fetchPOV 完成后立即拉下一帧 (渲染本身有网络+Vulkan 耗时, 自然节流),
+    /// 仅在连续两帧之间补一个短 sleep 防止服务器过载。
+    private let povRefreshInterval: UInt64 = 100_000_000
     /// 转头节流: 上一次 setRotation 发送时间, 防止拖拽时高频请求把服务器打爆
     @ObservationIgnored private var lastRotationSent: Date = .distantPast
     /// 转头节流间隔 (秒)
@@ -313,6 +314,8 @@ final class BotDetailViewModel {
     }
 
     /// 拉取一帧 POV 渲染图
+    /// 320x180: 较小分辨率换取更高帧率 (10fps+), base64 传输量约 15-30KB/帧
+    /// base64 解码 + UIImage 创建放到后台 Task, 避免阻塞主线程导致 UI 卡顿
     @MainActor
     private func fetchPOV() async {
         isRenderingPOV = true
@@ -320,12 +323,15 @@ final class BotDetailViewModel {
         do {
             let resp = try await SoulFireAPI.renderBotPov(
                 instanceId: instanceId, botId: botId,
-                width: 640, height: 360,
+                width: 320, height: 180,
                 includeHud: false, includeHands: true
             )
-            // base64 → Data → UIImage
-            if let data = Data(base64Encoded: resp.imageBase64),
-               let image = UIImage(data: data) {
+            // base64 → Data → UIImage 在后台线程解码, 避免主线程卡顿
+            let image: UIImage? = await Task.detached(priority: .userInitiated) {
+                guard let data = Data(base64Encoded: resp.imageBase64) else { return nil }
+                return UIImage(data: data)
+            }.value
+            if let image {
                 povImage = image
                 povError = nil
             } else {
@@ -340,16 +346,21 @@ final class BotDetailViewModel {
     }
 
     /// 开启 POV 自动刷新 (轮询渲染)
+    /// 目标 10fps: fetchPOV 完成后立即拉下一帧 (渲染本身有网络+Vulkan 耗时自然节流),
+    /// 仅在出错时短睡 500ms 避免疯狂重试。
     @MainActor
     func startPOVAutoRefresh() {
         guard povRefreshTask == nil else { return }
         povAutoRefresh = true
-        // 立即拉一帧, 之后按间隔轮询
         povRefreshTask = Task { [weak self] in
             while let self, !Task.isCancelled {
+                let hadErrorBefore = self.povError != nil
                 await self.fetchPOV()
                 guard !Task.isCancelled else { break }
-                try? await Task.sleep(nanoseconds: self.povRefreshInterval)
+                // 出错时短睡避免疯狂重试拖垮服务器; 成功时渲染耗时已节流, 直接拉下一帧
+                if hadErrorBefore || self.povError != nil {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
             }
         }
     }

@@ -234,14 +234,16 @@ struct BotDetailView: View {
             }
         }
         // 拖拽改视角 (画面内拖动 = 转头)
-        // 水平拖动 → yaw, 垂直拖动 → pitch (反向, 模拟触屏滑动视角)
+        // 水平拖动 → yaw (右拖=右转, yaw+)
+        // 垂直拖动 → pitch (上拖=抬头, pitch-; Minecraft pitch 正值=向下看)
         .contentShape(RoundedRectangle(cornerRadius: MCTheme.cornerRadiusSmall))
         .gesture(
             DragGesture(minimumDistance: 6)
                 .onChanged { value in
-                    // 累计位移转角度 (灵敏度: 每点 0.6°)
+                    // 灵敏度: 每点 0.6°
                     let yawDelta = Double(value.translation.width) * 0.6
-                    let pitchDelta = Double(-value.translation.height) * 0.6
+                    // 手指上滑 translation.height<0, 应抬头 pitch 减少 → 直接用 height (不取反)
+                    let pitchDelta = Double(value.translation.height) * 0.6
                     vm.lookDelta(yawDelta: yawDelta, pitchDelta: pitchDelta)
                 }
         )
@@ -252,11 +254,13 @@ struct BotDetailView: View {
     }
 
     /// 转头十字控制盘 (左/右/上/下, 支持长按连续转头)
+    /// Minecraft pitch: 正值=向下看, 负值=向上看
+    /// 所以「上」按钮 pitch=-15 (抬头), 「下」按钮 pitch=+15 (低头)
     private func lookPad(_ vm: BotDetailViewModel) -> some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
                 Spacer()
-                lookButton(vm, yaw: 0, pitch: 15, icon: "arrow.up", label: "上")
+                lookButton(vm, yaw: 0, pitch: -15, icon: "arrow.up", label: "上")
                 Spacer()
             }
             HStack(spacing: 8) {
@@ -287,7 +291,7 @@ struct BotDetailView: View {
             }
             HStack(spacing: 8) {
                 Spacer()
-                lookButton(vm, yaw: 0, pitch: -15, icon: "arrow.down", label: "下")
+                lookButton(vm, yaw: 0, pitch: 15, icon: "arrow.down", label: "下")
                 Spacer()
             }
         }
