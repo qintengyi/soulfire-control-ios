@@ -239,8 +239,9 @@ struct BotLiveState: Codable, Sendable {
     let x: Double?
     let y: Double?
     let z: Double?
-    let xRot: Double?
-    let yRot: Double?
+    /// var 以支持转头时本地乐观更新 (lookDelta/lookAbsolute 立即改朝向, 不等服务端回包)
+    var xRot: Double?
+    var yRot: Double?
     let health: Double?
     let maxHealth: Double?
     let foodLevel: Int?
