@@ -16,6 +16,7 @@ enum MCTheme {
     static let diamond = Color(red: 0.30, green: 0.82, blue: 0.85)           // 钻石青 #4DD1D9
     static let emerald = Color(red: 0.28, green: 0.76, blue: 0.42)           // 绿宝石 #47C26B
     static let gold = Color(red: 0.96, green: 0.80, blue: 0.28)              // 金锭 #F5CC48
+    static let lapis = Color(red: 0.35, green: 0.45, blue: 0.85)             // 青金石蓝 #5A73D9 (视角控制用)
 
     // MARK: 文字
     static let textPrimary = Color.white.opacity(0.96)

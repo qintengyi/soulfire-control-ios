@@ -54,12 +54,12 @@ struct BotDetailView: View {
         // App 进入后台/ inactive 时紧急停止方向移动, 防止松手事件丢失导致 Bot 自己跑
         .onChange(of: scenePhase) { _, phase in
             if phase != .active, let vm {
-                vm.emergencyStopDirectionalMovement()
+                vm.cleanup()
             }
         }
         // 离开页面时也停止方向移动
         .onDisappear {
-            vm?.emergencyStopDirectionalMovement()
+            vm?.cleanup()
         }
     }
 
@@ -78,6 +78,9 @@ struct BotDetailView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
+                // POV 实时画面 + 转头控制
+                povCard(vm)
+
                 // 控制板
                 controlPad(vm)
 
@@ -94,6 +97,237 @@ struct BotDetailView: View {
             .padding(.bottom, 30)
         }
         .refreshable { await vm.loadBot() }
+    }
+
+    // MARK: POV 实时画面卡 (含拖拽视角 + 转头十字盘)
+
+    @ViewBuilder
+    private func povCard(_ vm: BotDetailViewModel) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("第一人称画面")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(MCTheme.textSecondary)
+                Spacer()
+                // 自动刷新开关
+                Button {
+                    vm.togglePOVAutoRefresh()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: vm.povAutoRefresh ? "pause.circle.fill" : "play.circle.fill")
+                            .font(.system(size: 13))
+                        Text(vm.povAutoRefresh ? "暂停" : "自动")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundStyle(vm.povAutoRefresh ? MCTheme.emerald : MCTheme.textSecondary)
+                }
+                .buttonStyle(.plain)
+                // 手动刷新
+                Button {
+                    Task { await vm.renderPOVOnce() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(MCTheme.diamond)
+                }
+                .buttonStyle(.plain)
+                .disabled(vm.isRenderingPOV)
+            }
+
+            // 画面区域 (16:9) — 支持拖拽视角
+            povViewport(vm)
+
+            // 转头控制盘 (十字按键, 支持长按连续转头)
+            lookPad(vm)
+        }
+        .mcCard()
+    }
+
+    /// 画面视口: 显示渲染图 + 拖拽手势改视角 + 加载/错误态
+    private func povViewport(_ vm: BotDetailViewModel) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: MCTheme.cornerRadiusSmall, style: .continuous)
+                .fill(Color.black)
+                .aspectRatio(16.0/9.0, contentMode: .fit)
+                .overlay(
+                    RoundedRectangle(cornerRadius: MCTheme.cornerRadiusSmall, style: .continuous)
+                        .strokeBorder(MCTheme.surfaceRaised.opacity(0.6), lineWidth: 0.5)
+                )
+
+            // 渲染图
+            if let image = vm.povImage {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .aspectRatio(16.0/9.0, contentMode: .fill)
+                    .clipShape(RoundedRectangle(cornerRadius: MCTheme.cornerRadiusSmall, style: .continuous))
+                    .transition(.opacity)
+            }
+
+            // 加载态 (首次渲染 / 自动刷新中画面已有则不遮挡)
+            if vm.isRenderingPOV && vm.povImage == nil {
+                VStack(spacing: 10) {
+                    ProgressView()
+                        .tint(MCTheme.diamond)
+                        .controlSize(.large)
+                    Text("正在渲染画面…")
+                        .font(.system(size: 12))
+                        .foregroundStyle(MCTheme.textSecondary)
+                }
+            }
+
+            // 错误态 (无画面时显示)
+            if vm.povImage == nil, let err = vm.povError {
+                VStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 28))
+                        .foregroundStyle(MCTheme.gold)
+                    Text(err)
+                        .font(.system(size: 11))
+                        .foregroundStyle(MCTheme.textTertiary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                }
+            }
+
+            // 无画面占位提示
+            if vm.povImage == nil && vm.povError == nil && !vm.isRenderingPOV {
+                VStack(spacing: 8) {
+                    Image(systemName: "eye.slash")
+                        .font(.system(size: 30))
+                        .foregroundStyle(MCTheme.textTertiary)
+                    Text("点击「自动」开始实时画面")
+                        .font(.system(size: 12))
+                        .foregroundStyle(MCTheme.textTertiary)
+                }
+            }
+
+            // 自动刷新中右上角指示器
+            if vm.povAutoRefresh && vm.povImage != nil {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(MCTheme.emerald)
+                        .frame(width: 6, height: 6)
+                        .opacity(0.8)
+                    Text("LIVE")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(MCTheme.emerald)
+                }
+                .padding(6)
+                .background(Capsule().fill(Color.black.opacity(0.4)))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                .padding(8)
+            }
+
+            // 当前朝向水印 (左下角)
+            if let live = vm.liveState, live.yRot != nil {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(String(format: "yaw %.0f°", live.yRot ?? 0))
+                    Text(String(format: "pitch %.0f°", live.xRot ?? 0))
+                }
+                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.85))
+                .padding(6)
+                .background(RoundedRectangle(cornerRadius: 4).fill(Color.black.opacity(0.4)))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                .padding(8)
+            }
+        }
+        // 拖拽改视角 (画面内拖动 = 转头)
+        // 水平拖动 → yaw, 垂直拖动 → pitch (反向, 模拟触屏滑动视角)
+        .contentShape(RoundedRectangle(cornerRadius: MCTheme.cornerRadiusSmall))
+        .gesture(
+            DragGesture(minimumDistance: 6)
+                .onChanged { value in
+                    // 累计位移转角度 (灵敏度: 每点 0.6°)
+                    let yawDelta = Double(value.translation.width) * 0.6
+                    let pitchDelta = Double(-value.translation.height) * 0.6
+                    vm.lookDelta(yawDelta: yawDelta, pitchDelta: pitchDelta)
+                }
+        )
+        .onTapGesture(count: 2) {
+            // 双击重置视角到正前
+            vm.lookAbsolute(yaw: 0, pitch: 0)
+        }
+    }
+
+    /// 转头十字控制盘 (左/右/上/下, 支持长按连续转头)
+    private func lookPad(_ vm: BotDetailViewModel) -> some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Spacer()
+                lookButton(vm, yaw: 0, pitch: 15, icon: "arrow.up", label: "上")
+                Spacer()
+            }
+            HStack(spacing: 8) {
+                lookButton(vm, yaw: -15, pitch: 0, icon: "arrow.left", label: "左")
+                // 中间: 重置视角
+                Button {
+                    vm.lookAbsolute(yaw: 0, pitch: 0)
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: "scope")
+                            .font(.system(size: 19, weight: .bold))
+                        Text("归位")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(MCTheme.textSecondary)
+                    .frame(width: 72, height: 56)
+                    .background(
+                        RoundedRectangle(cornerRadius: MCTheme.cornerRadiusSmall, style: .continuous)
+                            .fill(MCTheme.backgroundElevated)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: MCTheme.cornerRadiusSmall, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                lookButton(vm, yaw: 15, pitch: 0, icon: "arrow.right", label: "右")
+            }
+            HStack(spacing: 8) {
+                Spacer()
+                lookButton(vm, yaw: 0, pitch: -15, icon: "arrow.down", label: "下")
+                Spacer()
+            }
+        }
+    }
+
+    /// 转头按钮: 按下触发一次偏移, 长按则每隔节流间隔持续触发
+    private func lookButton(_ vm: BotDetailViewModel, yaw: Double, pitch: Double, icon: String, label: String) -> some View {
+        VStack(spacing: 3) {
+            Image(systemName: icon)
+                .font(.system(size: 19, weight: .bold))
+            Text(label)
+                .font(.system(size: 10, weight: .semibold))
+        }
+        .foregroundStyle(MCTheme.lapis)
+        .frame(width: 72, height: 56)
+        .background(
+            RoundedRectangle(cornerRadius: MCTheme.cornerRadiusSmall, style: .continuous)
+                .fill(MCTheme.lapis.opacity(0.15))
+                .overlay(
+                    RoundedRectangle(cornerRadius: MCTheme.cornerRadiusSmall, style: .continuous)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.15), Color.clear],
+                                startPoint: .top, endPoint: .bottom
+                            ),
+                            lineWidth: 0.5
+                        )
+                )
+        )
+        .contentShape(RoundedRectangle(cornerRadius: MCTheme.cornerRadiusSmall))
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    // 按下即触发一次转头 (lookDelta 内部有节流, 防重发)
+                    vm.lookDelta(yawDelta: yaw, pitchDelta: pitch)
+                }
+                .onEnded { _ in
+                    // 长按持续拖拽时 onChanged 会持续触发, 抬手自然停止
+                }
+        )
     }
 
     // MARK: 背包入口按钮 (醒目)

@@ -522,6 +522,35 @@ struct MetricsDistributions: Codable, Sendable {
     let foodHistogram: [Int]?
 }
 
+// MARK: - POV 渲染 (BotService /v1/.../pov:render, schema 2.11.0)
+// 服务端用 headless Vulkan 渲染 bot 第一人称视角, 返回 base64 PNG。
+// 必须满足: bot 在线 + 有有效 player 和 level。
+
+/// POV 渲染响应
+struct BotRenderPovResponse: Codable, Sendable {
+    /// Base64 编码的 PNG 图像数据
+    let imageBase64: String
+    /// 图像 MIME 类型 ("image/png")
+    let imageMimeType: String
+    /// 本次渲染实际使用的参数
+    let metadata: BotRenderPovMetadata
+}
+
+/// POV 渲染元数据 (本次实际使用的渲染参数)
+struct BotRenderPovMetadata: Codable, Sendable {
+    let width: Int?
+    let height: Int?
+    let fov: Double?
+    let maxDistance: Int?
+    let cameraX: Double?
+    let cameraY: Double?
+    let cameraZ: Double?
+    let yRot: Double?
+    let xRot: Double?
+    let includedHud: Bool?
+    let includedHands: Bool?
+}
+
 // MARK: - 错误
 
 struct APIErrorBody: Codable, Sendable {

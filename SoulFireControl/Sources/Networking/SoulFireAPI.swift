@@ -97,6 +97,38 @@ enum SoulFireAPI {
         )
     }
 
+    // MARK: POV 渲染 (Bot 第一人称画面)
+    // GET /v1/instances/{id}/bots/{botId}/pov:render
+    // 服务端用 headless Vulkan 渲染 bot 第一视角为 PNG, 返回 base64 编码图像。
+    // 可选参数:
+    //   width/height: 像素尺寸 (默认 854x480, 最大 1920x1080)
+    //   fov: 垂直视场角 (度, 默认服务端 FOV, 范围 1.0~179.0)
+    //   camera_x/y/z: 相机坐标 (默认 bot 眼睛位置)
+    //   y_rot/x_rot: 相机朝向 (默认 bot 当前朝向)
+    //   include_hud: 是否渲染 HUD (默认 true)
+    //   include_hands: 是否渲染第一人称手和手持物品 (默认 true)
+    //
+    // 用法: 实时画面用默认参数 (跟随 bot 视角); 转头时不需要单独渲染,
+    //       setRotation 改变 bot 朝向后下一帧 POV 自动反映新视角。
+    static func renderBotPov(
+        instanceId: String,
+        botId: String,
+        width: Int = 640,
+        height: Int = 360,
+        includeHud: Bool = false,
+        includeHands: Bool = true
+    ) async throws -> BotRenderPovResponse {
+        // 手动构造 query string (APIClient.request 走相对路径, 支持 ?query)
+        var queryItems: [String] = []
+        queryItems.append("width=\(width)")
+        queryItems.append("height=\(height)")
+        if !includeHud { queryItems.append("include_hud=false") }
+        if !includeHands { queryItems.append("include_hands=false") }
+        let query = queryItems.joined(separator: "&")
+        let path = "/v1/instances/\(instanceId)/bots/\(botId)/pov:render?\(query)"
+        return try await client.request(path, method: .get, as: BotRenderPovResponse.self)
+    }
+
     static func setMovement(instanceId: String, botId: String, state: MovementState) async throws {
         let _: EmptyObject = try await client.request(
             "/v1/instances/\(instanceId)/bots/\(botId)/movement:set",

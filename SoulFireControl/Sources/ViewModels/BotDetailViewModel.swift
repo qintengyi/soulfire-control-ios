@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import Observation
 
 // MARK: - 单个 Bot 详情 VM (控制台)
@@ -30,6 +31,25 @@ final class BotDetailViewModel {
     var isLoading = false
     var errorMessage: String?
     var actionMessage: String?
+
+    // POV 实时画面
+    /// 当前渲染的 PNG 图像 (UIImage), nil 表示未渲染/无画面
+    var povImage: UIImage?
+    /// 是否正在请求渲染 (防并发 + UI loading)
+    var isRenderingPOV = false
+    /// 是否开启自动刷新 (轮询渲染)
+    var povAutoRefresh = false
+    /// 渲染错误信息 (用于 UI 提示, 例如 Bot 离线无法渲染)
+    var povError: String?
+    /// POV 渲染轮询任务
+    @ObservationIgnored private var povRefreshTask: Task<Void, Never>?
+    /// 渲染间隔 (秒)。SoulFire 用 headless Vulkan 渲染, 单帧耗时几百 ms ~ 数秒,
+    /// 太快会堆积请求拖慢服务器；太慢画面不跟手。1.2s 是体验和服务器负载的平衡点。
+    private let povRefreshInterval: UInt64 = 1_200_000_000
+    /// 转头节流: 上一次 setRotation 发送时间, 防止拖拽时高频请求把服务器打爆
+    @ObservationIgnored private var lastRotationSent: Date = .distantPast
+    /// 转头节流间隔 (秒)
+    private let rotationThrottleInterval: TimeInterval = 0.12
 
     init(instanceId: String, botId: String) {
         self.instanceId = instanceId
@@ -254,6 +274,13 @@ final class BotDetailViewModel {
         actionMessage = "已紧急停止移动"
     }
 
+    /// 页面消失 / App 进入后台时统一清理: 停止 POV 轮询 + 紧急停止移动
+    @MainActor
+    func cleanup() {
+        stopPOVAutoRefresh()
+        emergencyStopDirectionalMovement()
+    }
+
     @MainActor
     func resetMovement() async {
         movement = MovementState()
@@ -273,6 +300,130 @@ final class BotDetailViewModel {
             try await SoulFireAPI.setRotation(instanceId: instanceId, botId: botId, yaw: yaw, pitch: pitch)
         } catch {
             // 静默
+        }
+    }
+
+    // MARK: POV 实时画面
+
+    /// 手动触发一次 POV 渲染 (用于"刷新"按钮)
+    @MainActor
+    func renderPOVOnce() async {
+        guard !isRenderingPOV else { return }
+        await fetchPOV()
+    }
+
+    /// 拉取一帧 POV 渲染图
+    @MainActor
+    private func fetchPOV() async {
+        isRenderingPOV = true
+        defer { isRenderingPOV = false }
+        do {
+            let resp = try await SoulFireAPI.renderBotPov(
+                instanceId: instanceId, botId: botId,
+                width: 640, height: 360,
+                includeHud: false, includeHands: true
+            )
+            // base64 → Data → UIImage
+            if let data = Data(base64Encoded: resp.imageBase64),
+               let image = UIImage(data: data) {
+                povImage = image
+                povError = nil
+            } else {
+                povError = "图像解码失败"
+            }
+        } catch let e as APIError {
+            // Bot 离线 / 未加载 level / 服务器不支持 POV 渲染
+            povError = e.localizedDescription
+        } catch {
+            povError = error.localizedDescription
+        }
+    }
+
+    /// 开启 POV 自动刷新 (轮询渲染)
+    @MainActor
+    func startPOVAutoRefresh() {
+        guard povRefreshTask == nil else { return }
+        povAutoRefresh = true
+        // 立即拉一帧, 之后按间隔轮询
+        povRefreshTask = Task { [weak self] in
+            while let self, !Task.isCancelled {
+                await self.fetchPOV()
+                guard !Task.isCancelled else { break }
+                try? await Task.sleep(nanoseconds: self.povRefreshInterval)
+            }
+        }
+    }
+
+    /// 停止 POV 自动刷新
+    @MainActor
+    func stopPOVAutoRefresh() {
+        povRefreshTask?.cancel()
+        povRefreshTask = nil
+        povAutoRefresh = false
+    }
+
+    /// 切换 POV 自动刷新开关
+    @MainActor
+    func togglePOVAutoRefresh() {
+        if povAutoRefresh { stopPOVAutoRefresh() } else { startPOVAutoRefresh() }
+    }
+
+    // MARK: 转头控制 (基于 setRotation, 改变 bot 朝向后下一帧 POV 自动反映)
+
+    /// 归一化 yaw 到 [-180, 180]
+    private func normalizeYaw(_ yaw: Double) -> Double {
+        var y = yaw.truncatingRemainder(dividingBy: 360)
+        if y > 180 { y -= 360 }
+        if y < -180 { y += 360 }
+        return y
+    }
+
+    /// 归一化 pitch 到 [-90, 90]
+    private func clampPitch(_ pitch: Double) -> Double {
+        max(-90, min(90, pitch))
+    }
+
+    /// 转头: 相对当前朝向偏移 (用于拖拽 / 十字按键)
+    /// 节流: 两次发送间隔不少于 rotationThrottleInterval, 避免高频请求
+    @MainActor
+    func lookDelta(yawDelta: Double, pitchDelta: Double) {
+        let now = Date()
+        guard now.timeIntervalSince(lastRotationSent) >= rotationThrottleInterval else { return }
+        lastRotationSent = now
+
+        let currentYaw = liveState?.yRot ?? 0
+        let currentPitch = liveState?.xRot ?? 0
+        let newYaw = normalizeYaw(currentYaw + yawDelta)
+        let newPitch = clampPitch(currentPitch + pitchDelta)
+
+        // 乐观更新本地 liveState (UI 立即反映, 不等服务端回包)
+        if var live = liveState {
+            live.yRot = newYaw
+            live.xRot = newPitch
+            liveState = live
+        }
+
+        let instanceId = self.instanceId
+        let botId = self.botId
+        Task {
+            try? await SoulFireAPI.setRotation(instanceId: instanceId, botId: botId, yaw: newYaw, pitch: newPitch)
+        }
+    }
+
+    /// 转头到绝对角度 (用于重置视角等)
+    @MainActor
+    func lookAbsolute(yaw: Double, pitch: Double) {
+        let newYaw = normalizeYaw(yaw)
+        let newPitch = clampPitch(pitch)
+        if var live = liveState {
+            live.yRot = newYaw
+            live.xRot = newPitch
+            liveState = live
+        }
+        let instanceId = self.instanceId
+        let botId = self.botId
+        Task {
+            try? await SoulFireAPI.setRotation(instanceId: instanceId, botId: botId, yaw: newYaw, pitch: newPitch)
         }
     }
 
